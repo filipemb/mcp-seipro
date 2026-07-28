@@ -258,6 +258,13 @@ class SEIWebClient:
             raise RuntimeError(f"URL inesperada após login: {final_url}")
 
         self._inbox_url = final_url
+        # Sessão nova invalida todo infra_hash: os caches guardam links
+        # assinados da sessão anterior e os populate usam setdefault, então sem
+        # limpar aqui o relogin reaproveitaria link morto.
+        self._trabalhar_links.clear()
+        self._menu_links.clear()
+        self._form_action = None
+        self._form_hidden = {}
         # popula cache do form principal e dos links de processos a partir
         # da própria resposta do post-login (já contém o HTML da inbox)
         self._extract_main_form(post_resp.text)
@@ -399,6 +406,44 @@ class SEIWebClient:
             if resp.status_code != 200:
                 raise RuntimeError(f"{acao}: HTTP {resp.status_code} após re-login")
         return resp.text
+
+    async def _abrir_processo(self, protocolo: str) -> httpx.Response:
+        """Abre o frameset `procedimento_trabalhar` de um processo.
+
+        O href vem do cache alimentado pela inbox e carrega `infra_hash` preso
+        à sessão. Depois de muita navegação o SEI pode invalidá-lo e devolver a
+        tela de login com HTTP 200 — sem tratar, o sintoma que aparece lá na
+        frente é um confuso "ifrArvore não encontrado". Aqui isso vira um
+        relogin: o login limpa os caches e a inbox regenera os links.
+        """
+        if self._inbox_url is None:
+            await self.login()
+
+        for tentativa in (1, 2):
+            if protocolo not in self._trabalhar_links:
+                await self.fetch_inbox(detalhada=False)
+                if protocolo not in self._trabalhar_links:
+                    raise RuntimeError(
+                        f"Protocolo {protocolo!r} não está na caixa da unidade atual. "
+                        f"Alguns dos disponíveis: "
+                        f"{list(self._trabalhar_links)[:5]}"
+                    )
+
+            url = urljoin(str(self._inbox_url), self._trabalhar_links[protocolo])
+            resp = await self._http.get(url, headers={"Referer": str(self._inbox_url)})
+            if resp.status_code != 200:
+                raise RuntimeError(f"procedimento_trabalhar status={resp.status_code}")
+            if "txtUsuario" not in resp.text:
+                return resp
+
+            if tentativa == 2:
+                raise RuntimeError(
+                    "Sessão do SEI caiu e o relogin não recuperou o link do processo."
+                )
+            logger.info("Link do processo expirou; re-logando e recarregando a inbox")
+            await self.login()
+
+        raise AssertionError("inalcançável")
 
     async def listar_tela(
         self,
@@ -684,31 +729,9 @@ class SEIWebClient:
         if self._inbox_url is None:
             raise RuntimeError("login() não foi chamado antes de consultar_processo()")
 
-        # garante que o protocolo está no cache de links da inbox
-        if protocolo_formatado not in self._trabalhar_links:
-            # tenta uma fetch da inbox (pode trazer mais links)
-            await self.fetch_inbox(detalhada=False)
-            if protocolo_formatado not in self._trabalhar_links:
-                raise RuntimeError(
-                    f"Protocolo {protocolo_formatado!r} não encontrado nos "
-                    f"links da inbox. Disponíveis: "
-                    f"{list(self._trabalhar_links.keys())[:5]}..."
-                )
-
-        trab_url = urljoin(str(self._inbox_url), self._trabalhar_links[protocolo_formatado])
-
         # Step 1: procedimento_trabalhar.php (frameset, leve)
-        r1 = await self._http.get(trab_url, headers={"Referer": str(self._inbox_url)})
-        if r1.status_code != 200:
-            raise RuntimeError(f"procedimento_trabalhar status={r1.status_code}")
-
-        # detecta sessão expirada
-        if 'name="txtUsuario"' in r1.text or 'id="txtUsuario"' in r1.text:
-            logger.info("Sessão SEI expirou, re-logando")
-            self._form_action = None
-            self._form_hidden = {}
-            await self.login()
-            return await self.consultar_processo(protocolo_formatado)
+        r1 = await self._abrir_processo(protocolo_formatado)
+        trab_url = str(r1.url)
 
         soup_fs = BeautifulSoup(r1.text, "html.parser")
         ifr = soup_fs.find("iframe", id="ifrArvore")
@@ -837,20 +860,9 @@ class SEIWebClient:
         if self._inbox_url is None:
             raise RuntimeError("login() não foi chamado")
 
-        # garante que o protocolo está no cache
-        if protocolo_formatado not in self._trabalhar_links:
-            await self.fetch_inbox(detalhada=False)
-            if protocolo_formatado not in self._trabalhar_links:
-                raise RuntimeError(
-                    f"Protocolo {protocolo_formatado!r} não encontrado na inbox"
-                )
-
-        trab_url = urljoin(str(self._inbox_url), self._trabalhar_links[protocolo_formatado])
-
         # frameset → arvore
-        r1 = await self._http.get(trab_url, headers={"Referer": str(self._inbox_url)})
-        if r1.status_code != 200:
-            raise RuntimeError(f"trabalhar status={r1.status_code}")
+        r1 = await self._abrir_processo(protocolo_formatado)
+        trab_url = str(r1.url)
         soup_fs = BeautifulSoup(r1.text, "html.parser")
         ifr = soup_fs.find("iframe", id="ifrArvore")
         if not ifr:
