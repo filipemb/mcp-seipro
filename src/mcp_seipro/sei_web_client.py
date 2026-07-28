@@ -23,7 +23,7 @@ import os
 import re
 import warnings
 from typing import Any, Optional
-from urllib.parse import parse_qsl, urljoin
+from urllib.parse import parse_qsl, urlencode, urljoin
 
 import httpx
 from bs4 import BeautifulSoup
@@ -124,9 +124,33 @@ class SEIWebClient:
         self._form_hidden: dict[str, str] = {}
         # cache de URLs de processos individuais (protocolo → href pré-assinado)
         self._trabalhar_links: dict[str, str] = {}
+        # cache de URLs de tela (acao → href pré-assinado do menu/inbox)
+        self._menu_links: dict[str, str] = {}
+        # charset das páginas (o SEI serve iso-8859-1); o POST tem que sair no
+        # mesmo encoding, senão termo acentuado não casa nenhum registro
+        self._charset = "iso-8859-1"
 
     async def close(self) -> None:
         await self._http.aclose()
+
+    async def _post_form(
+        self,
+        url: str,
+        dados: dict[str, Any],
+        referer: Optional[str] = None,
+    ) -> httpx.Response:
+        """POST de formulário no charset da instância (o httpx assume UTF-8).
+
+        Sem isso, termo com acento vira sequência UTF-8 numa aplicação
+        iso-8859-1 e a busca não casa nada — falha silenciosa, devolve zero
+        resultados como se não existisse registro.
+        """
+        corpo = urlencode(dados, doseq=True, encoding=self._charset,
+                          errors="xmlcharrefreplace")
+        cabecalhos = {"Content-Type": "application/x-www-form-urlencoded"}
+        if referer:
+            cabecalhos["Referer"] = referer
+        return await self._http.post(url, content=corpo, headers=cabecalhos)
 
     # ------------------------------------------------------------------
     # Login flow
@@ -148,6 +172,7 @@ class SEIWebClient:
             )
         if resp.status_code != 200:
             raise RuntimeError(f"GET login.php retornou {resp.status_code}")
+        self._charset = resp.charset_encoding or self._charset
 
         html = resp.text
         if "g-recaptcha" in html or "h-captcha" in html or "hcaptcha" in html:
@@ -237,6 +262,7 @@ class SEIWebClient:
         # da própria resposta do post-login (já contém o HTML da inbox)
         self._extract_main_form(post_resp.text)
         self._populate_trabalhar_links(post_resp.text)
+        self._populate_menu_links(post_resp.text)
         logger.info("SEI web login bem-sucedido — inbox capturada")
 
     @staticmethod
@@ -316,6 +342,225 @@ class SEIWebClient:
             if txt and href:
                 self._trabalhar_links.setdefault(txt, href)
 
+    def _populate_menu_links(self, html: str) -> None:
+        """Mapeia `acao` → URL pré-assinada das telas do menu.
+
+        Mesma restrição do `_trabalhar_links`: o `infra_hash` é assinado por
+        ação, então reaproveitar o hash de uma tela em outra derruba a sessão
+        para o login. Só serve link que o próprio SEI renderizou.
+        """
+        soup = BeautifulSoup(html, "html.parser")
+        for a in soup.find_all("a", href=re.compile(r"acao=[a-z0-9_]+")):
+            href = (a.get("href") or "").replace("&amp;", "&")
+            m = re.search(r"acao=([a-z0-9_]+)", href)
+            if m and "infra_hash=" in href:
+                self._menu_links.setdefault(m.group(1), href)
+
+    # ------------------------------------------------------------------
+    # Navegação genérica de telas (listagens do menu)
+    # ------------------------------------------------------------------
+
+    async def abrir_tela(self, acao: str) -> str:
+        """Abre uma tela do menu pela `acao` e devolve o HTML.
+
+        Segue o link pré-assinado que a inbox renderiza. Se a ação ainda não
+        está no cache, busca a inbox uma vez para popular. Re-loga e repete
+        quando a sessão expira no meio do caminho.
+        """
+        if self._inbox_url is None:
+            await self.login()
+        if acao not in self._menu_links:
+            await self.fetch_inbox(detalhada=False)
+        href = self._menu_links.get(acao)
+        if href is None:
+            raise RuntimeError(
+                f"Ação '{acao}' não está disponível no menu desta unidade/perfil. "
+                f"Disponíveis: {', '.join(sorted(self._menu_links))}"
+            )
+
+        url = urljoin(str(self._inbox_url), href)
+        resp = await self._http.get(url, headers={"Referer": str(self._inbox_url)})
+        if resp.status_code != 200:
+            raise RuntimeError(f"{acao}: HTTP {resp.status_code}")
+        if 'name="txtUsuario"' in resp.text:
+            logger.info("Sessão SEI expirou em %s, re-logando", acao)
+            self._menu_links.clear()
+            self._form_action = None
+            self._form_hidden = {}
+            await self.login()
+            await self.fetch_inbox(detalhada=False)
+            href = self._menu_links.get(acao)
+            if href is None:
+                raise RuntimeError(f"Ação '{acao}' sumiu do menu após re-login.")
+            resp = await self._http.get(
+                urljoin(str(self._inbox_url), href),
+                headers={"Referer": str(self._inbox_url)},
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"{acao}: HTTP {resp.status_code} após re-login")
+        return resp.text
+
+    async def listar_tela(
+        self,
+        acao: str,
+        filtros: Optional[dict[str, str]] = None,
+        **extra: Any,
+    ) -> dict:
+        """Abre uma tela de listagem e devolve as linhas da tabela principal.
+
+        `filtros` reenvia o form da própria tela com os campos preenchidos —
+        é o filtro server-side, o único que enxerga além da página corrente
+        (a grid do SEI corta em 50 linhas).
+        """
+        html = await self.abrir_tela(acao)
+        if filtros:
+            html = await self._reenviar_form(html, acao, filtros)
+        colunas, linhas = parse_tabela(html)
+        out: dict[str, Any] = {"acao": acao, "colunas": colunas,
+                               "total": len(linhas), "itens": linhas}
+        if filtros:
+            out["filtros"] = filtros
+        if not linhas and "Nenhum registro encontrado" in html:
+            out["mensagem"] = "Nenhum registro encontrado"
+        out.update(extra)
+        return out
+
+    async def _reenviar_form(self, html: str, acao: str, campos: dict[str, str]) -> str:
+        """Reenvia o form de uma tela com campos sobrescritos e devolve o HTML."""
+        soup = BeautifulSoup(html, "html.parser")
+        form = None
+        for f in soup.find_all("form"):
+            if f"acao={acao}" in (f.get("action") or ""):
+                form = f
+                break
+        if form is None:
+            raise RuntimeError(f"Form de '{acao}' não encontrado para filtrar.")
+
+        dados = self._campos_do_form(form)
+        dados.update(campos)
+        dados.update(self._descobrir_submit(form))
+        url = urljoin(str(self._inbox_url), (form.get("action") or "").replace("&amp;", "&"))
+        resp = await self._post_form(url, dados, referer=str(self._inbox_url))
+        if resp.status_code != 200:
+            raise RuntimeError(f"{acao} (filtro): HTTP {resp.status_code}")
+        return resp.text
+
+    @staticmethod
+    def _campos_do_form(form) -> dict[str, Any]:
+        """Estado atual de um form renderizado, pronto para reenvio.
+
+        Só entra o que o browser enviaria: campo com valor, checkbox/radio
+        marcado, option selecionada. Campo repetido (select múltiplo, como o
+        `selOrgaoPesquisa[]` com os 69 órgãos) vira lista — que é como o httpx
+        serializa chave repetida.
+        """
+        dados: dict[str, Any] = {}
+
+        def guarda(nome: str, valor: str) -> None:
+            if nome in dados:
+                atual = dados[nome]
+                dados[nome] = (atual if isinstance(atual, list) else [atual]) + [valor]
+            else:
+                dados[nome] = valor
+
+        for e in form.find_all(["input", "select", "textarea"]):
+            nome = e.get("name")
+            if not nome:
+                continue
+            if e.name == "select":
+                for opt in e.find_all("option"):
+                    if opt.has_attr("selected") and opt.get("value") is not None:
+                        guarda(nome, opt["value"])
+            elif e.name == "textarea":
+                guarda(nome, e.get_text())
+            else:
+                tipo = (e.get("type") or "text").lower()
+                if tipo in ("checkbox", "radio"):
+                    if e.has_attr("checked"):
+                        guarda(nome, e.get("value", "on"))
+                elif tipo not in ("submit", "button", "reset", "image", "file"):
+                    guarda(nome, e.get("value", "") or "")
+        return dados
+
+    async def pesquisar(
+        self,
+        q: str = "",
+        *,
+        alvo: str = "",
+        protocolo: str = "",
+        unidade: str = "",
+        assunto: str = "",
+        descricao: str = "",
+        numero_documento: str = "",
+        data_inicio: str = "",
+        data_fim: str = "",
+        incluir_tramitacao: bool = False,
+        inicio: int = 0,
+        extras: Optional[dict[str, str]] = None,
+    ) -> dict:
+        """Pesquisa do SEI (tela `protocolo_pesquisar`), via reenvio do form.
+
+        Reenvia o form `frmPesquisaProtocolo` com os defaults que a própria
+        tela trouxe (inclusive os 69 órgãos pré-selecionados) e sobrescreve só
+        o que foi pedido. `alvo`: 'P' processos, 'D' documentos (default da
+        tela). `unidade`/`assunto` são campos de texto com autocomplete — o
+        SEI aceita a sigla digitada.
+        """
+        html = await self.abrir_tela("protocolo_pesquisar")
+        soup = BeautifulSoup(html, "html.parser")
+        form = soup.find("form", id="frmPesquisaProtocolo")
+        if form is None:
+            form = soup.find("form", action=re.compile(r"acao=protocolo_pesquisar"))
+        if form is None:
+            raise RuntimeError("Form de pesquisa não encontrado na tela.")
+
+        dados = self._campos_do_form(form)
+        sobrescreve: dict[str, str] = {
+            "q": q,
+            "txtProtocoloPesquisa": protocolo,
+            "txtUnidade": unidade,
+            "txtAssunto": assunto,
+            "txtDescricaoPesquisa": descricao,
+            "txtNumeroDocumentoPesquisa": numero_documento,
+            "txtDataInicio": data_inicio,
+            "txtDataFim": data_fim,
+        }
+        # Os dois ramos do "Pesquisar em" têm checkbox próprio e o SEI ignora a
+        # busca se receber os do ramo desmarcado — a tela desabilita via JS, e
+        # reenviar o form cru manda os dois. Poda o ramo que não foi escolhido.
+        if alvo:
+            alvo = alvo.upper()
+            sobrescreve["rdoPesquisarEm"] = alvo
+            if alvo == "P":
+                for campo in ("chkSinDocumentosGerados", "chkSinDocumentosRecebidos"):
+                    dados.pop(campo, None)
+                dados["chkSinConsiderarDocumentos"] = "S"
+            elif alvo == "D":
+                dados.pop("chkSinConsiderarDocumentos", None)
+        sobrescreve = {k: v for k, v in sobrescreve.items() if v}
+        sobrescreve.update(extras or {})
+
+        dados.update(sobrescreve)
+        if incluir_tramitacao:
+            dados["chkSinTramitacao"] = "S"
+        if inicio:
+            # a tela pagina por offset (o "ver mais" do SEI), não por número
+            dados["hdnInicio"] = str(inicio)
+        dados.update(self._descobrir_submit(form))
+
+        url = urljoin(str(self._inbox_url), (form.get("action") or "").replace("&amp;", "&"))
+        resp = await self._post_form(url, dados, referer=str(self._inbox_url))
+        if resp.status_code != 200:
+            raise RuntimeError(f"pesquisa: HTTP {resp.status_code}")
+
+        itens = parse_pesquisa(resp.text)
+        return {
+            "criterios": sobrescreve,
+            "inicio": int(dados.get("hdnInicio") or 0),
+            "itens_pagina": len(itens),
+            "itens": itens,
+        }
+
     # ------------------------------------------------------------------
     # Listar processos (Controle de Processos / inbox)
     # ------------------------------------------------------------------
@@ -352,6 +597,7 @@ class SEIWebClient:
                 raise RuntimeError(f"fetch_inbox status={resp.status_code}")
             self._extract_main_form(resp.text)
             self._populate_trabalhar_links(resp.text)
+            self._populate_menu_links(resp.text)
             return len(resp.content), resp.text
 
         # Precisa do form action — fetch inicial se ainda não temos
@@ -400,6 +646,7 @@ class SEIWebClient:
         # atualiza cache do form (action e hashCriterios podem mudar entre páginas)
         self._extract_main_form(body)
         self._populate_trabalhar_links(body)
+        self._populate_menu_links(body)
         return len(resp.content), body
 
     # ------------------------------------------------------------------
@@ -731,6 +978,138 @@ class SEIWebClient:
 # ---------------------------------------------------------------------------
 # Parsers de HTML (independentes de instância)
 # ---------------------------------------------------------------------------
+
+_RE_ID_QS = re.compile(r"\b(id_[a-z_]+)=(\d+)")
+
+
+def parse_tabela(html: str, id_tabela: Optional[str] = None) -> tuple[list[str], list[dict]]:
+    """Parser genérico das listagens do SEI (grid `infraTable`).
+
+    Todas as telas de listagem do menu (unidades, blocos, marcadores, prazos,
+    lixeira, sobrestados, ...) usam a mesma estrutura: um `<table>` com `<th>`
+    de cabeçalho e uma linha por registro. Escolhe a tabela com mais colunas
+    nomeadas e ao menos uma linha de dados — as demais na página são layout.
+
+    De cada linha extrai, além das colunas: o `value` do checkbox de seleção
+    (que é o id do registro), os `id_*` presentes nos links de ação, e os
+    nomes das ações disponíveis.
+
+    Retorna `(colunas, linhas)`.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    candidatas = (
+        soup.find_all("table", id=id_tabela) if id_tabela else soup.find_all("table")
+    )
+
+    melhor = None
+    melhor_score = -1
+    for t in candidatas:
+        headers = [th.get_text(" ", strip=True) for th in t.find_all("th")]
+        nomeadas = sum(1 for h in headers if h)
+        linhas = [tr for tr in t.find_all("tr") if tr.find("td")]
+        if not nomeadas or not linhas:
+            continue
+        score = nomeadas * 100 + len(linhas)
+        if score > melhor_score:
+            melhor, melhor_score = t, score
+    if melhor is None:
+        return ([], [])
+
+    headers = [th.get_text(" ", strip=True) for th in melhor.find_all("th")]
+    colunas = [h if h else f"col{i}" for i, h in enumerate(headers)]
+
+    linhas: list[dict] = []
+    for tr in melhor.find_all("tr"):
+        tds = tr.find_all("td", recursive=False) or tr.find_all("td")
+        if not tds:
+            continue
+        row: dict[str, Any] = {}
+
+        chk = tr.find("input", attrs={"type": "checkbox"})
+        if chk is not None and chk.get("value"):
+            row["id"] = chk["value"]
+
+        acoes: list[str] = []
+        for a in tr.find_all("a", href=True):
+            href = a["href"].replace("&amp;", "&")
+            m = re.search(r"acao=([a-z0-9_]+)", href)
+            if m and m.group(1) not in acoes:
+                acoes.append(m.group(1))
+            for campo, valor in _RE_ID_QS.findall(href):
+                row.setdefault(campo, valor)
+
+        for i, nome in enumerate(colunas):
+            if i >= len(tds):
+                break
+            texto = tds[i].get_text(" ", strip=True)
+            if not texto:
+                continue
+            if nome.lower() in ("ações", "acoes", "ação", "acao"):
+                continue
+            row[nome] = texto
+
+        if acoes:
+            row["acoes"] = acoes
+        # linha sem nenhuma coluna textual é separador/rodapé de paginação
+        if any(k for k in row if k not in ("id", "acoes")):
+            linhas.append(row)
+
+    return (colunas, linhas)
+
+
+_RE_META_PESQUISA = re.compile(
+    r"Unidade:\s*(?P<unidade>\S+)\s*"
+    r"(?:Usu[áa]rio:\s*(?P<usuario>\S+)\s*)?"
+    r"(?:Inclus[ãa]o:\s*(?P<inclusao>[\d/]+))?"
+)
+
+
+def parse_pesquisa(html: str) -> list[dict]:
+    """Extrai os resultados da tela de pesquisa (`table.pesquisaResultado`).
+
+    O resultado não é um grid: cada registro ocupa três `<tr>` — título com os
+    links assinados, trecho do texto casado (`td.pesquisaSnippet`) e uma linha
+    de metadados ("Unidade: … Usuário: … Inclusão: …"). Por isso não passa pelo
+    `parse_tabela`, que espera cabeçalho.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    tabela = soup.find("table", class_="pesquisaResultado")
+    if tabela is None:
+        return []
+
+    itens: list[dict] = []
+    for tr in tabela.find_all("tr", class_="pesquisaTituloRegistro"):
+        item: dict[str, Any] = {}
+        img = tr.find("img", class_="arvore")
+        if img is not None and img.get("title"):
+            item["titulo"] = img["title"].strip()
+        protocolo = tr.find("a", class_="protocoloNormal")
+        if protocolo is not None:
+            item["protocolo"] = protocolo.get_text(" ", strip=True)
+            if protocolo.get("title"):
+                item.setdefault("tipo", protocolo["title"].strip())
+        for a in tr.find_all("a", href=True):
+            for campo, valor in _RE_ID_QS.findall(a["href"].replace("&amp;", "&")):
+                item.setdefault(campo, valor)
+
+        for irmao in tr.find_next_siblings("tr"):
+            if "pesquisaTituloRegistro" in (irmao.get("class") or []):
+                break
+            snippet = irmao.find("td", class_="pesquisaSnippet")
+            if snippet is not None:
+                texto = snippet.get_text(" ", strip=True)
+                if texto and texto != "...":
+                    item["trecho"] = texto
+                continue
+            texto = irmao.get_text(" ", strip=True)
+            m = _RE_META_PESQUISA.search(texto)
+            if m:
+                item.update({k: v for k, v in m.groupdict().items() if v})
+
+        if item:
+            itens.append(item)
+    return itens
+
 
 def parse_arvore_nos(html: str) -> list[dict]:
     """Extrai o array `Nos[]` do JS de arvore_montar.php.

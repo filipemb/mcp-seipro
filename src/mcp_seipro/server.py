@@ -116,6 +116,60 @@ def _get_web_client(ctx: Context) -> SEIWebClient:
     raise ValueError("SEIWebClient nao configurado.")
 
 
+async def _web_logado(ctx: Context) -> "SEIWebClient":
+    """SEIWebClient já autenticado, criando a sessão na primeira chamada."""
+    web = _get_web_client(ctx)
+    if web._inbox_url is None:
+        await web.login()
+    return web
+
+
+# Campo de filtro server-side de cada tela. Onde a tela não tem campo, o
+# filtro é aplicado sobre as linhas devolvidas — e aí só enxerga a página
+# corrente (a grid do SEI corta em 50).
+_CAMPO_FILTRO_TELA = {
+    "unidade_listar": "txtSiglaUnidade",
+    "bloco_interno_listar": "txtPalavrasPesquisaBloco",
+    "bloco_assinatura_listar": "txtPalavrasPesquisaBloco",
+    "protocolo_modelo_listar": "txtPalavrasPesquisaProtocoloModelo",
+}
+
+
+async def _listar_tela_web(
+    ctx: Context,
+    acao: str,
+    filtro: str = "",
+    limit: int = 0,
+) -> str:
+    """Roda uma listagem do menu pelo scraper e devolve o JSON da tool.
+
+    Quando a tela tem campo de busca próprio, `filtro` vai server-side (vê a
+    base inteira). Sem campo, filtra as linhas já carregadas — substring
+    case-insensitive em qualquer campo, limitado à página corrente.
+    """
+    web = await _web_logado(ctx)
+    campo = _CAMPO_FILTRO_TELA.get(acao)
+    if campo:
+        # sempre reenvia o campo, mesmo vazio: o SEI guarda o último critério
+        # na sessão e um GET simples voltaria a listagem já filtrada de antes
+        dados = await web.listar_tela(acao, filtros={campo: filtro})
+        filtro = ""
+    else:
+        dados = await web.listar_tela(acao)
+    itens = dados["itens"]
+    if filtro:
+        alvo = filtro.lower()
+        itens = [
+            i for i in itens
+            if any(alvo in str(v).lower() for v in i.values() if not isinstance(v, list))
+        ]
+    dados["total_filtrados"] = len(itens)
+    if limit and len(itens) > limit:
+        itens = itens[:limit]
+    dados["itens"] = itens
+    return _json(dados)
+
+
 _http_kwargs = {}
 if _http_mode:
     from pydantic import AnyHttpUrl
@@ -1565,8 +1619,23 @@ async def sei_pesquisar_processos(
     - grupo: id do grupo de acompanhamento (use sei_listar_grupos_acompanhamento)
 
     Paginação: pagina=0 é a primeira página, pagina=1 a segunda, etc.
+
+    Com SEI_WEB_SCRAPER=1 a pesquisa roda pela tela `protocolo_pesquisar`, que
+    devolve 10 resultados por página e casa o texto no conteúdo dos documentos.
+    Nesse modo `id_unidade_geradora`/`id_assunto`/`grupo` são ignorados (a tela
+    filtra por sigla/nome, não por id) — use `sei_pesquisar` para os campos
+    próprios da tela.
     """
     try:
+        if _web_scraper_enabled():
+            web = await _web_logado(ctx)
+            return _json(await web.pesquisar(
+                q=palavras_chave or busca_rapida,
+                descricao=descricao,
+                data_inicio=data_inicio,
+                data_fim=data_fim,
+                inicio=pagina * 10,
+            ))
         client = _get_client(ctx)
         result = await client.pesquisar_processos(
             palavras_chave=palavras_chave,
@@ -1582,6 +1651,190 @@ async def sei_pesquisar_processos(
             start=pagina,
         )
         return _json(result)
+    except Exception as e:
+        return _error(str(e))
+
+
+# ---------------------------------------------------------------------------
+# Telas de listagem do menu, pelo scraper web.
+#
+# Existem para instalações onde o mod-wssei REST não responde (ex.: SEI de
+# Goiás, que devolve 500 `Class "MdWsSeiRest" not found` em toda rota). O que
+# o SEI expõe nessas telas não tem equivalente na REST, então aqui não há
+# fallback: sem SEI_WEB_SCRAPER=1 a tool avisa e não tenta a REST.
+# ---------------------------------------------------------------------------
+
+_SEM_SCRAPER = (
+    "Esta tool depende do scraper web. Ligue SEI_WEB_SCRAPER=1 na configuração "
+    "do MCP (a tela correspondente não existe na API REST)."
+)
+
+
+@mcp.tool()
+async def sei_pesquisar(
+    q: str = "",
+    protocolo: str = "",
+    alvo: str = "",
+    unidade: str = "",
+    assunto: str = "",
+    descricao: str = "",
+    numero_documento: str = "",
+    data_inicio: str = "",
+    data_fim: str = "",
+    incluir_tramitacao: bool = False,
+    pagina: int = 0,
+    ctx: Context = None,
+) -> str:
+    """Pesquisa do SEI com os campos da própria tela (`protocolo_pesquisar`).
+
+    Cobre o que a pesquisa da REST não expõe: número SEI, unidade e assunto por
+    texto, número do documento, e o recorte processos↔documentos.
+
+    - `q`: texto livre; casa no conteúdo dos documentos, não só nos metadados.
+    - `protocolo`: número SEI. Funciona no alvo padrão (documentos) — com
+      `alvo="P"` o SEI não indexa o número e devolve vazio.
+    - `alvo`: "P" processos, "D" documentos (padrão da tela).
+    - `unidade`/`assunto`: texto, aceita a sigla como digitada na tela.
+    - `incluir_tramitacao`: inclui processos que só passaram pela unidade.
+    - `pagina`: 10 resultados por página.
+
+    Cada item traz titulo, protocolo, tipo, id_procedimento, id_documento, o
+    trecho que casou e a unidade/usuário de inclusão.
+    """
+    try:
+        if not _web_scraper_enabled():
+            return _error(_SEM_SCRAPER)
+        web = await _web_logado(ctx)
+        return _json(await web.pesquisar(
+            q=q,
+            protocolo=protocolo,
+            alvo=alvo,
+            unidade=unidade,
+            assunto=assunto,
+            descricao=descricao,
+            numero_documento=numero_documento,
+            data_inicio=data_inicio,
+            data_fim=data_fim,
+            incluir_tramitacao=incluir_tramitacao,
+            inicio=pagina * 10,
+        ))
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
+async def sei_listar_blocos_internos(
+    filtro: str = "",
+    limit: int = 50,
+    ctx: Context = None,
+) -> str:
+    """Lista os blocos internos da unidade atual.
+
+    Traz número, estado (Gerado/Disponibilizado/Recebido/Concluído), unidade
+    geradora, grupo e descrição. Use o `id_bloco` em
+    sei_listar_processos_bloco_interno.
+    """
+    try:
+        if not _web_scraper_enabled():
+            return _error(_SEM_SCRAPER)
+        return await _listar_tela_web(ctx, "bloco_interno_listar", filtro, limit)
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
+async def sei_listar_prazos(
+    filtro: str = "",
+    limit: int = 50,
+    ctx: Context = None,
+) -> str:
+    """Lista o controle de prazos da unidade atual.
+
+    Um item por processo com prazo definido: processo, usuário, data
+    programada, prazo restante e data de conclusão.
+    """
+    try:
+        if not _web_scraper_enabled():
+            return _error(_SEM_SCRAPER)
+        return await _listar_tela_web(ctx, "controle_prazo_listar", filtro, limit)
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
+async def sei_listar_lixeira(
+    filtro: str = "",
+    limit: int = 50,
+    ctx: Context = None,
+) -> str:
+    """Lista a lixeira da unidade (processos e documentos excluídos).
+
+    Traz data, operação, processo, documento, identificação e unidade — útil
+    para achar o que foi excluído e por qual unidade.
+    """
+    try:
+        if not _web_scraper_enabled():
+            return _error(_SEM_SCRAPER)
+        return await _listar_tela_web(ctx, "lixeira_listar", filtro, limit)
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
+async def sei_listar_sobrestados(
+    filtro: str = "",
+    limit: int = 50,
+    ctx: Context = None,
+) -> str:
+    """Lista os processos sobrestados da unidade atual.
+
+    Diferente de sei_listar_sobrestamentos, que traz o histórico de UM
+    processo: aqui é a relação de todos os sobrestados da unidade, com
+    usuário, data, motivo e vinculação.
+    """
+    try:
+        if not _web_scraper_enabled():
+            return _error(_SEM_SCRAPER)
+        return await _listar_tela_web(ctx, "procedimento_sobrestado_listar", filtro, limit)
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
+async def sei_listar_retornos_programados(
+    filtro: str = "",
+    limit: int = 50,
+    ctx: Context = None,
+) -> str:
+    """Lista os retornos programados da unidade atual.
+
+    São os processos enviados com data de retorno marcada. Devolve
+    `mensagem: "Nenhum registro encontrado"` quando a unidade não tem nenhum.
+    """
+    try:
+        if not _web_scraper_enabled():
+            return _error(_SEM_SCRAPER)
+        return await _listar_tela_web(ctx, "retorno_programado_listar", filtro, limit)
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
+async def sei_consultar_painel_controle(
+    filtro: str = "",
+    limit: int = 100,
+    ctx: Context = None,
+) -> str:
+    """Painel de controle da unidade — contagens por grupo de acompanhamento.
+
+    Números agregados (processos, abertos, fechados) por grupo, do jeito que a
+    tela do SEI consolida. Para a lista de processos em si use
+    sei_listar_processos.
+    """
+    try:
+        if not _web_scraper_enabled():
+            return _error(_SEM_SCRAPER)
+        return await _listar_tela_web(ctx, "painel_controle_visualizar", filtro, limit)
     except Exception as e:
         return _error(str(e))
 
@@ -2563,8 +2816,13 @@ async def sei_pesquisar_marcadores(
     """Lista marcadores disponíveis na unidade atual.
 
     Use o 'id' retornado em sei_marcar_processo.
+
+    Com SEI_WEB_SCRAPER=1 lê da tela `marcador_listar`; a tela não tem campo de
+    busca, então `filtro` é aplicado sobre as linhas carregadas.
     """
     try:
+        if _web_scraper_enabled():
+            return await _listar_tela_web(ctx, "marcador_listar", filtro, limit)
         client = _get_client(ctx)
         result = await client.pesquisar_marcadores(filtro=filtro, limit=limit)
         return _json(result)
@@ -2846,8 +3104,14 @@ async def sei_pesquisar_blocos_assinatura(
     limit: int = 50,
     ctx: Context = None,
 ) -> str:
-    """Pesquisa blocos de assinatura existentes."""
+    """Pesquisa blocos de assinatura existentes.
+
+    Com SEI_WEB_SCRAPER=1 lê da tela `bloco_assinatura_listar`, e `filtro` vai
+    no campo de busca da própria tela (casa descrição e grupo do bloco).
+    """
     try:
+        if _web_scraper_enabled():
+            return await _listar_tela_web(ctx, "bloco_assinatura_listar", filtro, limit)
         client = _get_client(ctx)
         result = await client.pesquisar_blocos_assinatura(filtro=filtro, limit=limit)
         return _json(result)
@@ -2983,8 +3247,14 @@ async def sei_pesquisar_outras_unidades(
     Útil para tramitação — já filtra a unidade do usuário.
     Disponível desde mod-wssei 2.0.0 (SEI 4.0.x).
     Se falhar com erro inesperado, use sei_versao para verificar a versão instalada.
+
+    Com SEI_WEB_SCRAPER=1 lê da tela `unidade_listar`, que abrange todos os
+    órgãos: `filtro` casa a sigla no campo de busca da tela e a grid devolve no
+    máximo 50 linhas por consulta, então convém filtrar.
     """
     try:
+        if _web_scraper_enabled():
+            return await _listar_tela_web(ctx, "unidade_listar", filtro, limit)
         client = _get_client(ctx)
         result = await client.pesquisar_outras_unidades(
             filtro=filtro, limit=limit, start=pagina
@@ -3007,8 +3277,13 @@ async def sei_pesquisar_textos_padrao(
     automaticamente ao criar um novo documento interno.
     Disponível desde mod-wssei 2.0.0 (SEI 4.0.x).
     Se falhar com erro inesperado, use sei_versao para verificar a versão instalada.
+
+    Com SEI_WEB_SCRAPER=1 lê da tela `texto_padrao_interno_listar`; nesse modo
+    `pagina` é ignorado e `filtro` roda sobre as linhas carregadas.
     """
     try:
+        if _web_scraper_enabled():
+            return await _listar_tela_web(ctx, "texto_padrao_interno_listar", filtro, limit)
         client = _get_client(ctx)
         result = await client.pesquisar_textos_padrao(
             filtro=filtro, limit=limit, start=pagina
@@ -3393,8 +3668,13 @@ async def sei_listar_meus_acompanhamentos(
 
     Disponível desde mod-wssei 2.0.0 (SEI 4.0.x).
     Se falhar com erro inesperado, use sei_versao para verificar a versão instalada.
+
+    Com SEI_WEB_SCRAPER=1 lê da tela `acompanhamento_listar`, que traz o
+    acompanhamento da unidade inteira (não só o do usuário) e ignora `pagina`.
     """
     try:
+        if _web_scraper_enabled():
+            return await _listar_tela_web(ctx, "acompanhamento_listar", limit=limit)
         client = _get_client(ctx)
         result = await client.listar_meus_acompanhamentos(limit=limit, start=pagina)
         return _json(result)
@@ -3644,8 +3924,13 @@ async def sei_listar_modelos(
 
     Disponível desde mod-wssei 2.0.0 (SEI 4.0.x).
     Se falhar com erro inesperado, use sei_versao para verificar a versão instalada.
+
+    Com SEI_WEB_SCRAPER=1 lê da tela `protocolo_modelo_listar`, com `filtro` no
+    campo de busca da tela; `id_grupo` e `pagina` são ignorados nesse modo.
     """
     try:
+        if _web_scraper_enabled():
+            return await _listar_tela_web(ctx, "protocolo_modelo_listar", filtro, limit)
         client = _get_client(ctx)
         result = await client.listar_modelos(
             id_grupo=id_grupo, filtro=filtro, limit=limit, start=pagina

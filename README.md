@@ -59,6 +59,45 @@ O script pergunta suas credenciais, instala o pacote e configura o Claude Deskto
 >
 > Você pode escanear o QR Code com a câmera do celular para copiar o link, ou simplesmente anotar os dados a partir do menu.
 
+### Modo scraper (`SEI_WEB_SCRAPER=1`)
+
+Quando a instalação não tem REST utilizável — o SEI de Goiás, por exemplo, responde
+`500 Class "MdWsSeiRest" not found` em toda rota do mod-wssei — dá para operar a
+leitura pela própria interface web. Com `SEI_WEB_SCRAPER=1` estas tools passam a ler
+das telas do menu, sem tocar na REST:
+
+| Tool | Tela | Observação |
+|---|---|---|
+| `sei_pesquisar` | `protocolo_pesquisar` | só existe nesse modo; expõe número SEI, unidade, assunto e o recorte processos↔documentos |
+| `sei_pesquisar_processos` | `protocolo_pesquisar` | casa o texto no conteúdo dos documentos; 10 por página |
+| `sei_pesquisar_outras_unidades` | `unidade_listar` | filtro server-side pela sigla |
+| `sei_pesquisar_blocos_assinatura` | `bloco_assinatura_listar` | filtro server-side |
+| `sei_listar_blocos_internos` | `bloco_interno_listar` | só existe nesse modo |
+| `sei_listar_prazos` | `controle_prazo_listar` | só existe nesse modo |
+| `sei_listar_lixeira` | `lixeira_listar` | só existe nesse modo |
+| `sei_listar_sobrestados` | `procedimento_sobrestado_listar` | todos da unidade (a REST só tem por processo) |
+| `sei_listar_retornos_programados` | `retorno_programado_listar` | só existe nesse modo |
+| `sei_consultar_painel_controle` | `painel_controle_visualizar` | só existe nesse modo |
+| `sei_pesquisar_marcadores` | `marcador_listar` | filtro client-side |
+| `sei_pesquisar_textos_padrao` | `texto_padrao_interno_listar` | filtro client-side |
+| `sei_listar_modelos` | `protocolo_modelo_listar` | filtro server-side |
+| `sei_listar_meus_acompanhamentos` | `acompanhamento_listar` | traz a unidade inteira |
+
+Somam-se às cinco que já usavam o scraper: `sei_listar_processos`,
+`sei_consultar_processo`, `sei_arvore_processo`, `sei_listar_documentos` e
+`sei_listar_atividades`.
+
+Três detalhes do SEI que essa navegação impõe, e que valem para quem for estender:
+
+- **`infra_hash` é assinado por ação.** Reaproveitar o hash de uma tela em outra
+  derruba a sessão para o login. Só serve link que o próprio SEI renderizou — daí o
+  cache `_menu_links`.
+- **Critério de busca é sticky na sessão.** Um GET na tela repete o último filtro
+  aplicado, então o campo é reenviado sempre, vazio inclusive.
+- **O POST tem que sair no charset da instância** (iso-8859-1 no SEI 4/5). Mandar
+  UTF-8 não dá erro: a busca simplesmente devolve zero registros para qualquer termo
+  acentuado.
+
 ### Registro no Claude Code
 
 Adicione ao `.mcp.json` do projeto ou `~/.claude.json` (global):
