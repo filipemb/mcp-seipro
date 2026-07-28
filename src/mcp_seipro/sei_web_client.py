@@ -407,6 +407,31 @@ class SEIWebClient:
                 raise RuntimeError(f"{acao}: HTTP {resp.status_code} após re-login")
         return resp.text
 
+    async def _resolver_unidade(self, termo: str) -> tuple[str, str]:
+        """Sigla informada → (sigla completa, id) via tela de unidades.
+
+        Os campos de unidade do SEI são autocomplete: o filtro server-side olha
+        o hidden com o id e ignora o texto. Sem resolver, a busca sai sem
+        recorte nenhum e devolve resultado de todo mundo.
+        """
+        dados = await self.listar_tela(
+            "unidade_listar", filtros={"txtSiglaUnidade": termo}
+        )
+        itens = dados.get("itens") or []
+        if not itens:
+            raise RuntimeError(f"Nenhuma unidade casa com {termo!r}.")
+
+        alvo = termo.strip().upper()
+        exatas = [i for i in itens if (i.get("Sigla") or "").upper() == alvo]
+        escolhida = exatas[0] if exatas else itens[0]
+        if not exatas and len(itens) > 1:
+            siglas = ", ".join(str(i.get("Sigla")) for i in itens[:8])
+            raise RuntimeError(
+                f"{termo!r} casa {len(itens)} unidades — informe a sigla completa. "
+                f"Candidatas: {siglas}"
+            )
+        return (str(escolhida.get("Sigla") or termo), str(escolhida.get("id_unidade") or ""))
+
     async def _abrir_processo(self, protocolo: str) -> httpx.Response:
         """Abre o frameset `procedimento_trabalhar` de um processo.
 
@@ -534,7 +559,6 @@ class SEIWebClient:
         alvo: str = "",
         protocolo: str = "",
         unidade: str = "",
-        assunto: str = "",
         descricao: str = "",
         numero_documento: str = "",
         data_inicio: str = "",
@@ -548,9 +572,13 @@ class SEIWebClient:
         Reenvia o form `frmPesquisaProtocolo` com os defaults que a própria
         tela trouxe (inclusive os 69 órgãos pré-selecionados) e sobrescreve só
         o que foi pedido. `alvo`: 'P' processos, 'D' documentos (default da
-        tela). `unidade`/`assunto` são campos de texto com autocomplete — o
-        SEI aceita a sigla digitada.
+        tela). `unidade` aceita a sigla e é resolvida para o id, porque o campo
+        é autocomplete e o SEI filtra pelo hidden, não pelo texto.
         """
+        id_unidade = ""
+        if unidade:
+            unidade, id_unidade = await self._resolver_unidade(unidade)
+
         html = await self.abrir_tela("protocolo_pesquisar")
         soup = BeautifulSoup(html, "html.parser")
         form = soup.find("form", id="frmPesquisaProtocolo")
@@ -564,7 +592,7 @@ class SEIWebClient:
             "q": q,
             "txtProtocoloPesquisa": protocolo,
             "txtUnidade": unidade,
-            "txtAssunto": assunto,
+            "hdnIdUnidade": id_unidade,
             "txtDescricaoPesquisa": descricao,
             "txtNumeroDocumentoPesquisa": numero_documento,
             "txtDataInicio": data_inicio,

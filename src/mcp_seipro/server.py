@@ -1352,16 +1352,23 @@ async def sei_listar_processos(
     """
     try:
         if _web_scraper_enabled():
-            web = _get_web_client(ctx)
-            if web._inbox_url is None:
-                await web.login()
-            return _json(await web.listar_processos(
+            web = await _web_logado(ctx)
+            dados = await web.listar_processos(
                 detalhada=True,
                 pagina=pagina,
                 apenas_meus=(apenas_meus.upper() == "S"),
                 tipo=tipo,
                 filtro=filtro,
-            ))
+            )
+            if apenas_contar:
+                total = dados["total_itens"]
+                tamanho = max(1, limit)
+                return _json({
+                    "total_itens": total,
+                    "itens_por_pagina": tamanho,
+                    "paginas": (total + tamanho - 1) // tamanho,
+                })
+            return _json(dados)
 
         client = _get_client(ctx)
 
@@ -1676,7 +1683,6 @@ async def sei_pesquisar(
     protocolo: str = "",
     alvo: str = "",
     unidade: str = "",
-    assunto: str = "",
     descricao: str = "",
     numero_documento: str = "",
     data_inicio: str = "",
@@ -1687,14 +1693,16 @@ async def sei_pesquisar(
 ) -> str:
     """Pesquisa do SEI com os campos da própria tela (`protocolo_pesquisar`).
 
-    Cobre o que a pesquisa da REST não expõe: número SEI, unidade e assunto por
-    texto, número do documento, e o recorte processos↔documentos.
+    Cobre o que a pesquisa da REST não expõe: número SEI, recorte por unidade,
+    número do documento, e a escolha entre processos e documentos.
 
     - `q`: texto livre; casa no conteúdo dos documentos, não só nos metadados.
     - `protocolo`: número SEI. Funciona no alvo padrão (documentos) — com
       `alvo="P"` o SEI não indexa o número e devolve vazio.
     - `alvo`: "P" processos, "D" documentos (padrão da tela).
-    - `unidade`/`assunto`: texto, aceita a sigla como digitada na tela.
+    - `unidade`: sigla (ex.: "CBM/BM/6-14022"). É resolvida para o id da
+      unidade antes de buscar; sigla ambígua devolve as candidatas em vez de
+      buscar sem recorte.
     - `incluir_tramitacao`: inclui processos que só passaram pela unidade.
     - `pagina`: 10 resultados por página.
 
@@ -1710,7 +1718,6 @@ async def sei_pesquisar(
             protocolo=protocolo,
             alvo=alvo,
             unidade=unidade,
-            assunto=assunto,
             descricao=descricao,
             numero_documento=numero_documento,
             data_inicio=data_inicio,
