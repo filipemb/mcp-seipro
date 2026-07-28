@@ -405,6 +405,10 @@ class SEIWebClient:
             )
             if resp.status_code != 200:
                 raise RuntimeError(f"{acao}: HTTP {resp.status_code} após re-login")
+        # Toda tela de listagem (acompanhamento, prazos, sobrestados, lixeira)
+        # linka os processos com hash válido. Colher daqui é o que permite
+        # abrir processo que não está na caixa da unidade.
+        self._populate_trabalhar_links(resp.text)
         return resp.text
 
     async def _resolver_unidade(self, termo: str) -> tuple[str, str]:
@@ -447,11 +451,17 @@ class SEIWebClient:
         for tentativa in (1, 2):
             if protocolo not in self._trabalhar_links:
                 await self.fetch_inbox(detalhada=False)
+            if protocolo not in self._trabalhar_links:
+                # fora da caixa da unidade: a pesquisa alcança qualquer processo
+                # a que o usuário tem acesso e devolve o link já assinado
+                try:
+                    await self.pesquisar(protocolo=protocolo)
+                except Exception as e:  # pesquisa é só o plano B
+                    logger.info("Pesquisa por %s falhou: %s", protocolo, e)
                 if protocolo not in self._trabalhar_links:
                     raise RuntimeError(
-                        f"Protocolo {protocolo!r} não está na caixa da unidade atual. "
-                        f"Alguns dos disponíveis: "
-                        f"{list(self._trabalhar_links)[:5]}"
+                        f"Protocolo {protocolo!r} não está na caixa da unidade atual "
+                        f"nem foi alcançado pela pesquisa — sem acesso ou número errado."
                     )
 
             url = urljoin(str(self._inbox_url), self._trabalhar_links[protocolo])
@@ -513,6 +523,7 @@ class SEIWebClient:
         resp = await self._post_form(url, dados, referer=str(self._inbox_url))
         if resp.status_code != 200:
             raise RuntimeError(f"{acao} (filtro): HTTP {resp.status_code}")
+        self._populate_trabalhar_links(resp.text)
         return resp.text
 
     @staticmethod
@@ -626,6 +637,9 @@ class SEIWebClient:
         if resp.status_code != 200:
             raise RuntimeError(f"pesquisa: HTTP {resp.status_code}")
 
+        # o resultado linka cada processo com hash válido — é o caminho para
+        # abrir processo de qualquer unidade, não só o da caixa
+        self._populate_trabalhar_links(resp.text)
         itens = parse_pesquisa(resp.text)
         return {
             "criterios": sobrescreve,
@@ -872,11 +886,16 @@ class SEIWebClient:
             "documentos": docs,
         }
 
-    async def listar_atividades(self, protocolo_formatado: str) -> dict:
+    async def listar_atividades(
+        self,
+        protocolo_formatado: str,
+        paginas_max: int = 10,
+    ) -> dict:
         """Lista andamentos/atividades de um processo via web scraper.
 
         Scrape de `procedimento_consultar_historico.php` (~370 ms, vs ~2.5 s REST).
         Precisa da URL assinada do histórico que está na árvore do processo.
+        A tela pagina de 100 em 100; `paginas_max` limita quantas buscar.
 
         Retorna:
             {
@@ -918,21 +937,23 @@ class SEIWebClient:
         if r3.status_code != 200:
             raise RuntimeError(f"histórico status={r3.status_code}")
 
-        soup_h = BeautifulSoup(r3.text, "html.parser")
-        tbl = soup_h.find("table", id="tblHistorico")
-        andamentos: list[dict[str, str]] = []
-        if tbl:
-            for tr in tbl.find_all("tr")[1:]:  # pula header
-                tds = tr.find_all("td")
-                if len(tds) >= 4:
-                    andamentos.append({
-                        "data_hora": tds[0].get_text(" ", strip=True),
-                        "unidade": tds[1].get_text(" ", strip=True),
-                        "usuario": tds[2].get_text(" ", strip=True),
-                        "descricao": tds[3].get_text(" ", strip=True),
-                    })
+        andamentos = _parse_historico(r3.text)
+        total = _total_historico(r3.text)
 
-        return {
+        # A tela corta em 100 por página e só avisa no título
+        # ("Lista de Andamentos (184 registros - 1 a 100)"). Processo circular
+        # passa fácil disso, e ficar com a primeira página dá uma leitura
+        # errada de origem e de quem recebeu.
+        pagina = 0
+        while total is not None and len(andamentos) < total and pagina < paginas_max - 1:
+            pagina += 1
+            html = await self._pagina_historico(r3.text, hist_url, pagina)
+            novos = _parse_historico(html)
+            if not novos:
+                break
+            andamentos.extend(novos)
+
+        out: dict[str, Any] = {
             "processo": {
                 "protocolo": protocolo_formatado,
                 "id_procedimento": id_proc,
@@ -940,6 +961,24 @@ class SEIWebClient:
             "total_andamentos": len(andamentos),
             "andamentos": andamentos,
         }
+        if total is not None and len(andamentos) < total:
+            out["aviso"] = (
+                f"histórico tem {total} registros; devolvendo os {len(andamentos)} "
+                f"mais recentes (aumente paginas_max para ver o resto)"
+            )
+        return out
+
+    async def _pagina_historico(self, html: str, hist_url: str, pagina: int) -> str:
+        """Reenvia o form do histórico pedindo outra página."""
+        soup = BeautifulSoup(html, "html.parser")
+        form = soup.find("form", action=re.compile("procedimento_consultar_historico"))
+        if form is None:
+            return ""
+        dados = self._campos_do_form(form)
+        dados["hdnInfraPaginaAtual"] = str(pagina)
+        url = urljoin(hist_url, (form.get("action") or "").replace("&amp;", "&"))
+        resp = await self._post_form(url, dados, referer=hist_url)
+        return resp.text if resp.status_code == 200 else ""
 
     async def listar_processos(
         self,
@@ -1020,6 +1059,35 @@ class SEIWebClient:
 # ---------------------------------------------------------------------------
 
 _RE_ID_QS = re.compile(r"\b(id_[a-z_]+)=(\d+)")
+_RE_TOTAL_HISTORICO = re.compile(r"\(\s*([\d.]+)\s+registros?", re.I)
+
+
+def _total_historico(html: str) -> Optional[int]:
+    """Total de andamentos anunciado no título da tela do histórico.
+
+    O SEI escreve "Lista de Andamentos (184 registros - 1 a 100)" — é o único
+    lugar que denuncia que a página está cortada.
+    """
+    m = _RE_TOTAL_HISTORICO.search(html)
+    return int(m.group(1).replace(".", "")) if m else None
+
+
+def _parse_historico(html: str) -> list[dict[str, str]]:
+    """Linhas da tabela de andamentos de uma página do histórico."""
+    tbl = BeautifulSoup(html, "html.parser").find("table", id="tblHistorico")
+    if tbl is None:
+        return []
+    linhas: list[dict[str, str]] = []
+    for tr in tbl.find_all("tr")[1:]:  # pula header
+        tds = tr.find_all("td")
+        if len(tds) >= 4:
+            linhas.append({
+                "data_hora": tds[0].get_text(" ", strip=True),
+                "unidade": tds[1].get_text(" ", strip=True),
+                "usuario": tds[2].get_text(" ", strip=True),
+                "descricao": tds[3].get_text(" ", strip=True),
+            })
+    return linhas
 
 
 def parse_tabela(html: str, id_tabela: Optional[str] = None) -> tuple[list[str], list[dict]]:
