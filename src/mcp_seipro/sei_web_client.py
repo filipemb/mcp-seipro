@@ -129,6 +129,8 @@ class SEIWebClient:
         # charset das páginas (o SEI serve iso-8859-1); o POST tem que sair no
         # mesmo encoding, senão termo acentuado não casa nenhum registro
         self._charset = "iso-8859-1"
+        # (url, html) da tela de escolha de tipo, reaproveitada entre listar e criar
+        self._cache_escolher_tipo: tuple[str, str] = ("", "")
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -213,7 +215,7 @@ class SEIWebClient:
         # botão submit. Sem isso, o PHP renderiza apenas a página de login
         # novamente sem mensagem de erro. O nome varia entre versões do SEI
         # (sbmLogin no SIP antigo, sbmAcessar no SEI 4/5), então lê do form.
-        form.update(self._descobrir_submit(login_form))
+        form.update(self._descobrir_submit(login_form, padrao="sbmLogin"))
         for h in login_form.find_all("input", type="hidden"):
             name = h.get("name")
             if name and h.get("value") is not None:
@@ -273,14 +275,19 @@ class SEIWebClient:
         logger.info("SEI web login bem-sucedido — inbox capturada")
 
     @staticmethod
-    def _descobrir_submit(login_form) -> dict[str, str]:
-        """Par name=value do botão de submit do form de login.
+    def _descobrir_submit(form, padrao: Optional[str] = None) -> dict[str, str]:
+        """Par name=value do botão de submit de um form.
 
         SIP antigo usa <input name="sbmLogin" value="Acessar">; o SEI 4/5 usa
-        <button name="sbmAcessar"> com o rótulo no corpo da tag. Cai no
-        sbmLogin histórico quando o form não declara botão nomeado.
+        <button name="sbmAcessar"> com o rótulo no corpo da tag.
+
+        Devolve vazio quando não há botão nomeado — que é o caso das telas
+        submetidas por JavaScript (o botão é `type=button` e chama
+        `form.submit()`). Nessas, o browser não envia botão nenhum, e mandar um
+        nome inventado faz o backend ignorar o POST em silêncio. `padrao` só
+        existe para o login, onde a ausência do par derruba a autenticação.
         """
-        for tag in login_form.find_all(["button", "input"]):
+        for tag in form.find_all(["button", "input"]):
             if (tag.get("type") or "").lower() != "submit":
                 continue
             name = tag.get("name")
@@ -288,7 +295,7 @@ class SEIWebClient:
                 continue
             valor = tag.get("value") or tag.get_text(strip=True) or "Acessar"
             return {name: valor}
-        return {"sbmLogin": "Acessar"}
+        return {padrao: "Acessar"} if padrao else {}
 
     def _descobrir_sel_orgao(self, login_form, soup) -> str:
         """Descobre o value do <select selOrgao> que corresponde ao órgão.
@@ -886,6 +893,463 @@ class SEIWebClient:
             "documentos": docs,
         }
 
+    # ------------------------------------------------------------------
+    # Inclusão de documento (escrita)
+    # ------------------------------------------------------------------
+
+    async def _abrir_arvore(self, protocolo: str) -> tuple[httpx.Response, httpx.Response]:
+        """Abre o processo e a árvore, devolvendo as duas respostas."""
+        r1 = await self._abrir_processo(protocolo)
+        soup = BeautifulSoup(r1.text, "html.parser")
+        ifr = soup.find("iframe", id="ifrArvore")
+        if ifr is None:
+            raise RuntimeError("ifrArvore não encontrado")
+        r2 = await self._http.get(
+            urljoin(str(r1.url), ifr.get("src", "").replace("&amp;", "&")),
+            headers={"Referer": str(r1.url)},
+        )
+        if r2.status_code != 200:
+            raise RuntimeError(f"árvore: HTTP {r2.status_code}")
+        return r1, r2
+
+    async def listar_tipos_documento(self, protocolo_formatado: str) -> list[dict]:
+        """Tipos de documento que a unidade pode gerar neste processo.
+
+        A tela renderiza cada tipo como `onclick="escolher(<id_serie>)"`; o id
+        não aparece no href. Os ids variam por instalação, então não dá para
+        fixar em constante.
+        """
+        _, r2 = await self._abrir_arvore(protocolo_formatado)
+        m = re.search(r"(controlador\.php\?acao=documento_escolher_tipo[^\"']*)", r2.text)
+        if not m:
+            raise RuntimeError("Opção de incluir documento indisponível neste processo.")
+        url = urljoin(str(r2.url), m.group(1).replace("&amp;", "&"))
+        resp = await self._http.get(url, headers={"Referer": str(r2.url)})
+        if resp.status_code != 200:
+            raise RuntimeError(f"documento_escolher_tipo: HTTP {resp.status_code}")
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        tipos = []
+        for a in soup.find_all("a", onclick=re.compile(r"escolher\(\d+\)")):
+            id_serie = re.search(r"escolher\((\d+)\)", a["onclick"]).group(1)
+            nome = a.get_text(strip=True)
+            if nome:
+                tipos.append({"id_serie": id_serie, "nome": nome})
+        self._cache_escolher_tipo = (url, resp.text)
+        return tipos
+
+    async def criar_documento(
+        self,
+        protocolo_formatado: str,
+        tipo: str,
+        conteudo_html: str,
+        *,
+        descricao: str = "",
+        nome_arvore: str = "",
+        nivel_acesso: str = "0",
+        observacoes: str = "",
+    ) -> dict:
+        """Inclui documento interno no processo e grava o conteúdo. NÃO assina.
+
+        `tipo` é o nome do tipo como aparece na tela ("Despacho", "Relatório"),
+        casado sem diferenciar maiúsculas. `nivel_acesso`: "0" público,
+        "1" restrito, "2" sigiloso.
+
+        O documento nasce como minuta, editável e excluível. A assinatura é
+        ato pessoal do usuário no SEI e não é feita aqui.
+        """
+        tipos = await self.listar_tipos_documento(protocolo_formatado)
+        alvo = tipo.strip().lower()
+        casam = [t for t in tipos if t["nome"].strip().lower() == alvo]
+        if not casam:
+            casam = [t for t in tipos if alvo in t["nome"].strip().lower()]
+        if not casam:
+            raise RuntimeError(
+                f"Tipo {tipo!r} não disponível. Alguns dos tipos: "
+                + ", ".join(t["nome"] for t in tipos[:12])
+            )
+        if len(casam) > 1:
+            raise RuntimeError(
+                f"{tipo!r} casa {len(casam)} tipos: "
+                + ", ".join(t["nome"] for t in casam)
+            )
+        id_serie = casam[0]["id_serie"]
+
+        url_tipo, html_tipo = self._cache_escolher_tipo
+        soup = BeautifulSoup(html_tipo, "html.parser")
+        form = soup.find("form", id="frmDocumentoEscolherTipo")
+        if form is None:
+            raise RuntimeError("Formulário de escolha de tipo não encontrado.")
+        dados = self._campos_do_form(form)
+        dados["hdnIdSerie"] = id_serie
+        post_url = urljoin(url_tipo, (form.get("action") or "").replace("&amp;", "&"))
+        r_cad = await self._post_form(post_url, dados, referer=url_tipo)
+        if r_cad.status_code != 200 or "txtUsuario" in r_cad.text:
+            raise RuntimeError("Não consegui abrir o formulário de cadastro do documento.")
+
+        soup_cad = BeautifulSoup(r_cad.text, "html.parser")
+        form_cad = soup_cad.find("form", id="frmDocumentoCadastro")
+        if form_cad is None:
+            raise RuntimeError("Formulário de cadastro do documento não encontrado.")
+        campos = self._campos_do_form(form_cad)
+        campos.update({
+            "rdoTextoInicial": "N",          # nasce em branco; o conteúdo vai pelo editor
+            "txtDescricao": descricao,
+            "txtNomeArvore": nome_arvore,
+            "txaObservacoes": observacoes,
+            "rdoNivelAcesso": nivel_acesso,
+            # O botão "Salvar" é type=button e chama submeter(), que troca esse
+            # flag de 1 para 2 antes de enviar. É ele que distingue o POST de
+            # gravação do POST que só re-renderiza a tela: mandando 1, o SEI
+            # devolve o mesmo formulário, sem erro e sem criar nada.
+            "hdnFlagDocumentoCadastro": "2",
+        })
+        url_gerar = urljoin(str(r_cad.url), (form_cad.get("action") or "").replace("&amp;", "&"))
+        r_gerado = await self._post_form(url_gerar, campos, referer=str(r_cad.url))
+        if r_gerado.status_code != 200 or "txtUsuario" in r_gerado.text:
+            raise RuntimeError("Falha ao gerar o documento.")
+
+        validacao = re.search(r'txaInfraValidacao[^>]*>([^<]+)', r_gerado.text)
+        if validacao and validacao.group(1).strip():
+            raise RuntimeError(f"SEI recusou: {validacao.group(1).strip()}")
+
+        id_documento = self._extrair_id_documento(r_gerado)
+        if not id_documento:
+            raise RuntimeError(
+                "Documento pode não ter sido criado: id_documento não retornou."
+            )
+
+        await self._gravar_conteudo(protocolo_formatado, id_documento, conteudo_html)
+        return {
+            "processo": protocolo_formatado,
+            "id_documento": id_documento,
+            "tipo": casam[0]["nome"],
+            "descricao": descricao,
+            "nivel_acesso": nivel_acesso,
+            "assinado": False,
+            "aviso": "Documento criado como minuta. A assinatura é ato pessoal no SEI.",
+        }
+
+    async def ler_documento_direto(self, protocolo: str, id_documento: str) -> str:
+        """Conteúdo do documento pela árvore, sem passar pelo índice da pesquisa.
+
+        Documento recém-criado leva alguns minutos para entrar no índice; este
+        caminho enxerga na hora.
+        """
+        _, r_arv = await self._abrir_arvore(protocolo)
+        url = self._link_imprimir(r_arv.text, id_documento)
+        if url is None:
+            raise RuntimeError(f"Documento {id_documento} não está na árvore do processo.")
+        resp = await self._http.get(urljoin(str(r_arv.url), url),
+                                    headers={"Referer": str(r_arv.url)})
+        if resp.status_code != 200:
+            raise RuntimeError(f"documento_imprimir_web: HTTP {resp.status_code}")
+        from .html_utils import html_to_markdown
+        return html_to_markdown(resp.text)
+
+    async def excluir_documento(self, protocolo: str, id_documento: str) -> dict:
+        """Exclui documento não assinado da própria unidade.
+
+        O SEI só oferece a exclusão enquanto o documento é minuta; assinado, a
+        opção deixa de existir e nem chega aqui. Serve para desfazer inclusão
+        equivocada, não para apagar documento oficial.
+        """
+        _, r_arv = await self._abrir_arvore(protocolo)
+        m_tool = re.search(
+            r"controlador\.php\?acao=arvore_visualizar[^\"']*id_documento="
+            + re.escape(id_documento) + r"[^\"']*",
+            r_arv.text,
+        )
+        if not m_tool:
+            raise RuntimeError(f"Documento {id_documento} não está na árvore do processo.")
+        r_tool = await self._http.get(
+            urljoin(str(r_arv.url), m_tool.group(0).replace("&amp;", "&")),
+            headers={"Referer": str(r_arv.url)},
+        )
+        m_ex = re.search(r"controlador\.php\?acao=documento_excluir[^\"']*", r_tool.text)
+        if not m_ex:
+            raise RuntimeError(
+                f"Documento {id_documento} não pode ser excluído por esta unidade "
+                f"(provavelmente já assinado). Use o cancelamento pelo SEI."
+            )
+        resp = await self._http.get(
+            urljoin(str(r_tool.url), m_ex.group(0).replace("&amp;", "&")),
+            headers={"Referer": str(r_tool.url)},
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"documento_excluir: HTTP {resp.status_code}")
+        validacao = re.search(r"txaInfraValidacao[^>]*>([^<]+)", resp.text)
+        return {
+            "id_documento": id_documento,
+            "excluido": True,
+            "mensagem": validacao.group(1).strip() if validacao else "",
+        }
+
+    @staticmethod
+    def _extrair_id_documento(resp: httpx.Response) -> str:
+        """id_documento do documento recém-gerado, da URL ou do corpo."""
+        m = re.search(r"id_documento=(\d+)", str(resp.url))
+        if m:
+            return m.group(1)
+        m = re.search(r"id_documento=(\d+)", resp.text)
+        return m.group(1) if m else ""
+
+    # marcador que o SEI põe na seção de corpo de todo documento novo
+    _PLACEHOLDER_CORPO = "Elaborar o Texto"
+
+    async def _abrir_editor(self, protocolo: str, id_documento: str) -> httpx.Response:
+        """Abre `editor_montar` do documento, seguindo a barra de ações da árvore."""
+        _, r_arv = await self._abrir_arvore(protocolo)
+        m_tool = re.search(
+            r"controlador\.php\?acao=arvore_visualizar[^\"']*id_documento="
+            + re.escape(id_documento) + r"[^\"']*",
+            r_arv.text,
+        )
+        if not m_tool:
+            raise RuntimeError(f"Documento {id_documento} não aparece na árvore.")
+        r_tool = await self._http.get(
+            urljoin(str(r_arv.url), m_tool.group(0).replace("&amp;", "&")),
+            headers={"Referer": str(r_arv.url)},
+        )
+        m_ed = re.search(r"controlador\.php\?acao=editor_montar[^\"']*", r_tool.text)
+        if not m_ed:
+            raise RuntimeError(
+                f"Documento {id_documento} não é editável por esta unidade "
+                f"(pode já estar assinado)."
+            )
+        r_ed = await self._http.get(
+            urljoin(str(r_tool.url), m_ed.group(0).replace("&amp;", "&")),
+            headers={"Referer": str(r_tool.url)},
+        )
+        if r_ed.status_code != 200:
+            raise RuntimeError(f"editor_montar: HTTP {r_ed.status_code}")
+        return r_ed
+
+    @staticmethod
+    def _extrair_json(texto: str, chave: str) -> Any:
+        """Lê o objeto JSON que vem depois de `"chave":` num script da página."""
+        i = texto.find(f'"{chave}":')
+        if i < 0:
+            raise RuntimeError(f"Chave {chave!r} não encontrada na configuração do editor.")
+        i = texto.index("{", i)
+        nivel, dentro, escapa = 0, False, False
+        for j in range(i, len(texto)):
+            ch = texto[j]
+            if escapa:
+                escapa = False
+                continue
+            if ch == "\\":
+                escapa = True
+            elif ch == '"':
+                dentro = not dentro
+            elif not dentro:
+                if ch == "{":
+                    nivel += 1
+                elif ch == "}":
+                    nivel -= 1
+                    if nivel == 0:
+                        return json.loads(texto[i:j + 1])
+        raise RuntimeError(f"JSON de {chave!r} não fecha.")
+
+    async def _gravar_conteudo(
+        self,
+        protocolo: str,
+        id_documento: str,
+        conteudo_html: str,
+    ) -> None:
+        """Substitui o corpo do documento pelo HTML informado.
+
+        O editor do SEI 5 não grava HTML solto: o documento é um conjunto de
+        seções (cabeçalho, referência, assunto, número, corpo, fecho, rodapé) e
+        o POST tem que devolver todas. Cabeçalho e rodapé voltam intactos; só a
+        seção de corpo é trocada — identificada pelo texto de exemplo que o SEI
+        põe em documento recém-criado.
+        """
+        r_ed = await self._abrir_editor(protocolo, id_documento)
+
+        m_url = re.search(r'"urlSalvar"\s*:\s*"([^"]+)"', r_ed.text)
+        if not m_url:
+            raise RuntimeError("URL de gravação do editor não encontrada.")
+        url_salvar = urljoin(str(r_ed.url), m_url.group(1).replace("&amp;", "&"))
+        m_versao = re.search(r'"versao"\s*:\s*(\d+)', r_ed.text)
+        versao = int(m_versao.group(1)) if m_versao else 1
+
+        secoes: dict[str, str] = self._extrair_json(r_ed.text, "initialData")
+        corpo = next(
+            (nome for nome, html in secoes.items() if self._PLACEHOLDER_CORPO in html),
+            None,
+        )
+        if corpo is None:
+            raise RuntimeError(
+                f"Não identifiquei a seção de corpo do documento {id_documento}: "
+                f"ele já foi editado. Grave pelo SEI para não sobrescrever texto."
+            )
+        secoes[corpo] = conteudo_html
+
+        payload = {
+            "secoesConteudo": [{"nome": n, "html": h} for n, h in secoes.items()],
+            "ignorarNovaVersao": "N",
+            "versao": versao,
+            "comentarios": {"itens": [], "hashPosicoes": None},
+        }
+        resp = await self._http.post(
+            url_salvar,
+            content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Referer": str(r_ed.url)},
+        )
+        if resp.status_code != 200:
+            erro = ""
+            try:
+                erro = json.loads(resp.text).get("erro", "")
+            except Exception:
+                erro = resp.text[:160]
+            raise RuntimeError(f"Gravação do conteúdo falhou: {erro}")
+
+    async def documentos_indexados(self, protocolo_formatado: str) -> list[dict]:
+        """Documentos de um processo pelo índice da pesquisa.
+
+        A árvore carrega pasta por AJAX: num processo com muitos documentos o
+        SEI agrupa em pastas fechadas e o HTML só traz um nó "Aguarde...".
+        A pesquisa por protocolo não tem esse problema — devolve todos, com o
+        id de cada um.
+        """
+        vistos: dict[str, dict] = {}
+        for pagina in range(10):
+            r = await self.pesquisar(protocolo=protocolo_formatado, inicio=pagina * 10)
+            itens = r.get("itens") or []
+            for i in itens:
+                chave = i.get("id_documento") or i.get("id_anexo") or i.get("titulo", "")
+                # o título vem "Oficio Nº <protocolo> - <nome do documento>"
+                nome = re.sub(r"^.*?\bN[ºo°]\s*\d+\s*-\s*", "", i.get("titulo", ""))
+                vistos.setdefault(str(chave), {
+                    "id_documento": i.get("id_documento"),
+                    "id_anexo": i.get("id_anexo"),
+                    "nome": nome or i.get("titulo"),
+                    "unidade": i.get("unidade"),
+                    "inclusao": i.get("inclusao"),
+                    "link": i.get("link"),
+                })
+            if len(itens) < 10:
+                break
+        return list(vistos.values())
+
+    async def ler_documento(
+        self,
+        protocolo_formatado: str,
+        id_documento: str = "",
+        nome: str = "",
+    ) -> dict:
+        """Conteúdo de um documento do processo, em markdown.
+
+        Usa `documento_imprimir_web`, que devolve o documento inteiro numa
+        página só — sem os iframes aninhados da tela de visualização. Sem
+        `id_documento`, resolve pelo `nome` (substring, ex.: "Ofício Circular
+        100") no índice da pesquisa.
+        """
+        indexados = await self.documentos_indexados(protocolo_formatado)
+
+        if not id_documento:
+            if not nome:
+                raise RuntimeError(
+                    "Informe id_documento ou nome. Documentos: "
+                    + "; ".join(d["nome"] for d in indexados)
+                )
+            alvo = nome.lower()
+            casam = [d for d in indexados if alvo in (d["nome"] or "").lower()]
+            if not casam:
+                raise RuntimeError(
+                    f"Nenhum documento casa {nome!r}. Documentos: "
+                    + "; ".join(d["nome"] for d in indexados)
+                )
+            if len(casam) > 1:
+                raise RuntimeError(
+                    f"{nome!r} casa {len(casam)} documentos: "
+                    + "; ".join(d["nome"] for d in casam)
+                )
+            id_documento = casam[0]["id_documento"] or ""
+            if not id_documento:
+                raise RuntimeError(f"{casam[0]['nome']!r} é anexo — use baixar_anexo.")
+
+        meta = next((d for d in indexados if d.get("id_documento") == id_documento), {})
+        if not meta.get("link"):
+            raise RuntimeError(
+                f"Documento {id_documento} não está no índice do processo "
+                f"{protocolo_formatado}."
+            )
+
+        # Abre o processo pelo link do resultado da pesquisa: ele é assinado
+        # COM o id_documento, então a árvore que volta já traz o link de
+        # impressão desse documento. Não dá para forjar: o infra_hash cobre a
+        # query inteira, e trocar o id derruba a sessão para o login.
+        r1 = await self._http.get(urljoin(str(self._inbox_url), meta["link"]),
+                                  headers={"Referer": str(self._inbox_url)})
+        if r1.status_code != 200 or "txtUsuario" in r1.text:
+            raise RuntimeError(f"Não consegui abrir o documento {id_documento}.")
+        soup = BeautifulSoup(r1.text, "html.parser")
+        ifr = soup.find("iframe", id="ifrArvore")
+        if ifr is None:
+            raise RuntimeError("ifrArvore não encontrado")
+        r2 = await self._http.get(
+            urljoin(str(r1.url), ifr.get("src", "").replace("&amp;", "&")),
+            headers={"Referer": str(r1.url)},
+        )
+
+        url_imp = self._link_imprimir(r2.text, id_documento)
+        if url_imp is None:
+            raise RuntimeError(
+                f"Link de impressão do documento {id_documento} não veio na árvore."
+            )
+        resp = await self._http.get(urljoin(str(r2.url), url_imp),
+                                    headers={"Referer": str(r2.url)})
+        if resp.status_code != 200:
+            raise RuntimeError(f"documento_imprimir_web: HTTP {resp.status_code}")
+
+        from .html_utils import html_to_markdown
+        soup_doc = BeautifulSoup(resp.text, "html.parser")
+        titulo = soup_doc.find("title")
+        return {
+            "processo": protocolo_formatado,
+            "id_documento": id_documento,
+            "nome": meta.get("nome"),
+            "titulo": titulo.get_text(strip=True) if titulo else "",
+            "unidade": meta.get("unidade"),
+            "inclusao": meta.get("inclusao"),
+            "conteudo": html_to_markdown(resp.text),
+        }
+
+    @staticmethod
+    def _nivel_do_no(html_arvore: str, id_documento: str) -> Optional[str]:
+        """Nível de acesso do documento, pelo ícone que a árvore usa no nó.
+
+        O SEI troca o ícone do nó (documento_interno_restrito.svg,
+        ..._sigiloso.svg) — é o sinal disponível sem a REST. Só serve para
+        acionar o gate de conteúdo restrito; a autorização de fato é do SEI,
+        que já não entregaria o documento a quem não pode ver.
+        """
+        for m in re.finditer(r"Nos\[\d+\]\s*=\s*new infraArvoreNo\(([^;]*?)\);",
+                             html_arvore, re.S):
+            args = m.group(1)
+            if f'"{id_documento}"' not in args:
+                continue
+            baixo = args.lower()
+            if "sigiloso" in baixo:
+                return "sigiloso"
+            if "restrito" in baixo:
+                return "restrito"
+            return "publico"
+        return None
+
+    @staticmethod
+    def _link_imprimir(html_arvore: str, id_documento: str) -> Optional[str]:
+        """Link `documento_imprimir_web` na árvore, do documento pedido ou qualquer um."""
+        for m in re.finditer(
+            r"controlador\.php\?acao=documento_imprimir_web[^\"']*", html_arvore
+        ):
+            url = m.group(0).replace("&amp;", "&")
+            if not id_documento or f"id_documento={id_documento}" in url:
+                return url
+        return None
+
     async def listar_atividades(
         self,
         protocolo_formatado: str,
@@ -1197,8 +1661,13 @@ def parse_pesquisa(html: str) -> list[dict]:
             if protocolo.get("title"):
                 item.setdefault("tipo", protocolo["title"].strip())
         for a in tr.find_all("a", href=True):
-            for campo, valor in _RE_ID_QS.findall(a["href"].replace("&amp;", "&")):
+            href = a["href"].replace("&amp;", "&")
+            for campo, valor in _RE_ID_QS.findall(href):
                 item.setdefault(campo, valor)
+            # o href do resultado é assinado e já aponta o documento: é o único
+            # jeito de abrir documento que a árvore não carregou (pasta fechada)
+            if "acao=procedimento_trabalhar" in href:
+                item.setdefault("link", href)
 
         for irmao in tr.find_next_siblings("tr"):
             if "pesquisaTituloRegistro" in (irmao.get("class") or []):

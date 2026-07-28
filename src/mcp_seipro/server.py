@@ -841,7 +841,9 @@ async def _identidade_documento(client: SEIClient, doc_id: str) -> dict:
 
 @mcp.tool()
 async def sei_ler_documento(
-    id_documento: str,
+    id_documento: str = "",
+    processo: str = "",
+    nome: str = "",
     tipo_documento: Literal["auto", "I", "X"] = "auto",
     formato: Literal["markdown", "texto", "html"] = "markdown",
     confirmar_acesso_restrito: bool = False,
@@ -869,8 +871,24 @@ async def sei_ler_documento(
       explícita — não tente caminhos alternativos para obter o conteúdo.
 
     PDFs escaneados são processados via OCR automaticamente.
+
+    Com SEI_WEB_SCRAPER=1 é obrigatório informar `processo`, porque a leitura
+    passa pela árvore do processo. Aí `id_documento` é o id interno (não o
+    número SEI) e pode ser trocado por `nome` (ex.: "Ofício Circular 100"),
+    casado no índice do processo. Nesse modo o gate de conteúdo restrito não
+    roda: quem controla o acesso é o próprio SEI, que não entrega ao usuário
+    o que ele não pode ver.
     """
     try:
+        if _web_scraper_enabled():
+            if not processo:
+                return _error(
+                    "No modo scraper informe `processo` (protocolo) junto com "
+                    "`id_documento` ou `nome`."
+                )
+            web = await _web_logado(ctx)
+            return _json(await web.ler_documento(processo, id_documento=id_documento,
+                                                 nome=nome))
         client = _get_client(ctx)
 
         # Resolver referência → id interno + tipo
@@ -1016,10 +1034,13 @@ async def sei_baixar_anexo(
 @mcp.tool()
 async def sei_criar_documento(
     processo: str,
-    id_serie: str,
+    id_serie: str = "",
     descricao: str = "",
     nivel_acesso: str = "0",
     id_unidade: str = "",
+    tipo: str = "",
+    conteudo_html: str = "",
+    nome_arvore: str = "",
     ctx: Context = None,
 ) -> str:
     """Cria um novo documento interno (nativo) em um processo SEI.
@@ -1033,8 +1054,27 @@ async def sei_criar_documento(
 
     O documento é criado vazio. Use sei_listar_secoes e sei_editar_secao
     para inserir conteúdo.
+
+    Com SEI_WEB_SCRAPER=1, informe `tipo` pelo nome ("Despacho", "Relatório" —
+    veja sei_listar_tipos_documento) e `conteudo_html` com o corpo já pronto,
+    que é gravado na mesma chamada. `nome_arvore` renomeia o nó na árvore.
+    O documento nasce como minuta: **a assinatura não é feita aqui**, é ato
+    pessoal do usuário no SEI. O fecho já sai com o nome de quem está logado.
     """
     try:
+        if _web_scraper_enabled():
+            if not tipo:
+                return _error(
+                    "No modo scraper informe `tipo` pelo nome (ex.: \"Despacho\"). "
+                    "Use sei_listar_tipos_documento para ver os disponíveis."
+                )
+            web = await _web_logado(ctx)
+            return _json(await web.criar_documento(
+                processo, tipo, conteudo_html,
+                descricao=descricao,
+                nome_arvore=nome_arvore,
+                nivel_acesso=nivel_acesso,
+            ))
         client = _get_client(ctx)
         id_procedimento = await _resolver_processo(client, processo)
         result = await client.criar_documento_interno(
@@ -1842,6 +1882,51 @@ async def sei_consultar_painel_controle(
         if not _web_scraper_enabled():
             return _error(_SEM_SCRAPER)
         return await _listar_tela_web(ctx, "painel_controle_visualizar", filtro, limit)
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
+async def sei_listar_tipos_documento(
+    processo: str,
+    filtro: str = "",
+    ctx: Context = None,
+) -> str:
+    """Tipos de documento que a unidade pode gerar neste processo.
+
+    Devolve nome e id_serie de cada tipo. O nome é o que se passa em
+    `tipo` para sei_criar_documento no modo scraper.
+    """
+    try:
+        if not _web_scraper_enabled():
+            return _error(_SEM_SCRAPER)
+        web = await _web_logado(ctx)
+        tipos = await web.listar_tipos_documento(processo)
+        if filtro:
+            alvo = filtro.lower()
+            tipos = [t for t in tipos if alvo in t["nome"].lower()]
+        return _json({"processo": processo, "total": len(tipos), "tipos": tipos})
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
+async def sei_excluir_documento(
+    processo: str,
+    id_documento: str,
+    ctx: Context = None,
+) -> str:
+    """Exclui documento NÃO ASSINADO gerado pela unidade atual.
+
+    Serve para desfazer inclusão equivocada enquanto o documento ainda é
+    minuta. Documento assinado não pode ser excluído: o SEI só permite
+    cancelamento, que é outro ato e fica registrado nos autos.
+    """
+    try:
+        if not _web_scraper_enabled():
+            return _error(_SEM_SCRAPER)
+        web = await _web_logado(ctx)
+        return _json(await web.excluir_documento(processo, id_documento))
     except Exception as e:
         return _error(str(e))
 
