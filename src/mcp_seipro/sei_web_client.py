@@ -70,7 +70,10 @@ class SEIWebClient:
         if not verify_ssl:
             warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 
-        self.login_url = (
+        # Instalações que trocam o login do SIP por um módulo próprio (ex.: o SEI
+        # de Goiás usa modulos/goias/login-sei/MdGoiasLoginSEI.php) apontam a
+        # página de login por SEI_LOGIN_URL. Sem a variável, vale o SIP padrão.
+        self.login_url = kwargs.get("sei_login_url", os.environ.get("SEI_LOGIN_URL", "")) or (
             f"{self.sei_root}/sip/login.php"
             f"?sigla_orgao_sistema={self._sigla_orgao}&sigla_sistema={self._sigla_sistema}"
         )
@@ -180,15 +183,21 @@ class SEIWebClient:
             "txtUsuario": self._usuario,
             "pwdSenha": self._senha,
             "selOrgao": sel_orgao,
-            # Crítico: o backend só processa o login se receber o par
-            # name=value do botão submit. Sem isso, o PHP renderiza apenas
-            # a página de login novamente sem mensagem de erro.
-            "sbmLogin": "Acessar",
         }
+        # Crítico: o backend só processa o login se receber o par name=value do
+        # botão submit. Sem isso, o PHP renderiza apenas a página de login
+        # novamente sem mensagem de erro. O nome varia entre versões do SEI
+        # (sbmLogin no SIP antigo, sbmAcessar no SEI 4/5), então lê do form.
+        form.update(self._descobrir_submit(login_form))
         for h in login_form.find_all("input", type="hidden"):
             name = h.get("name")
             if name and h.get("value") is not None:
                 form[name] = h["value"]
+        # O onsubmit ("return acaoLogin(2)") sobrescreve hdnAcao antes do POST:
+        # o HTML estático traz 1, que não é a ação de acessar.
+        acao = re.search(r"acaoLogin\((\d+)", login_form.get("onsubmit") or "")
+        if acao and "hdnAcao" in form:
+            form["hdnAcao"] = acao.group(1)
         sel_ctx = login_form.find("select", attrs={"name": "selContexto"})
         if sel_ctx is not None:
             ctx_val = ""
@@ -229,6 +238,24 @@ class SEIWebClient:
         self._extract_main_form(post_resp.text)
         self._populate_trabalhar_links(post_resp.text)
         logger.info("SEI web login bem-sucedido — inbox capturada")
+
+    @staticmethod
+    def _descobrir_submit(login_form) -> dict[str, str]:
+        """Par name=value do botão de submit do form de login.
+
+        SIP antigo usa <input name="sbmLogin" value="Acessar">; o SEI 4/5 usa
+        <button name="sbmAcessar"> com o rótulo no corpo da tag. Cai no
+        sbmLogin histórico quando o form não declara botão nomeado.
+        """
+        for tag in login_form.find_all(["button", "input"]):
+            if (tag.get("type") or "").lower() != "submit":
+                continue
+            name = tag.get("name")
+            if not name:
+                continue
+            valor = tag.get("value") or tag.get_text(strip=True) or "Acessar"
+            return {name: valor}
+        return {"sbmLogin": "Acessar"}
 
     def _descobrir_sel_orgao(self, login_form, soup) -> str:
         """Descobre o value do <select selOrgao> que corresponde ao órgão.

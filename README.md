@@ -43,6 +43,7 @@ O script pergunta suas credenciais, instala o pacote e configura o Claude Deskto
 | `SEI_CONTEXTO` | Não | Contexto opcional |
 | `SEI_VERIFY_SSL` | Não | `true` (padrão) ou `false` |
 | `SEI_OCR_LANG` | Não | Idioma do OCR (padrão: `por`) |
+| `SEI_LOGIN_URL` | Não | Página de login do scraper web. Só é preciso em instalações que substituem o `/sip/login.php` por um módulo próprio (ex.: SEI de Goiás, `modulos/goias/login-sei/MdGoiasLoginSEI.php`) |
 | `SEI_PERMITIR_RESTRITOS` | Não | `false` (padrão) ou `true`. Ver "Privacidade e dados restritos" |
 
 > **Dica: como obter `SEI_URL` e `SEI_ORGAO` direto pelo SEI**
