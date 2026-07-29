@@ -149,7 +149,14 @@ class SEIWebClient:
         """
         corpo = urlencode(dados, doseq=True, encoding=self._charset,
                           errors="xmlcharrefreplace")
-        cabecalhos = {"Content-Type": "application/x-www-form-urlencoded"}
+        # Origin é obrigatório em parte das telas de escrita: sem ele o SEI
+        # processa o POST e devolve o próprio formulário, sem erro e sem
+        # gravar. Foi o que travou a abertura de processo — o corpo já estava
+        # idêntico ao do browser, faltava só este cabeçalho.
+        cabecalhos = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": self.sei_root,
+        }
         if referer:
             cabecalhos["Referer"] = referer
         return await self._http.post(url, content=corpo, headers=cabecalhos)
@@ -1014,6 +1021,7 @@ class SEIWebClient:
         hipotese_legal: str = "",
         observacoes: str = "",
         interessado: str = "",
+        assunto: str = "",
     ) -> dict:
         """Abre processo na unidade atual. Não tramita: fica aberto aqui.
 
@@ -1046,13 +1054,29 @@ class SEIWebClient:
             raise RuntimeError("Formulário de cadastro de processo não encontrado.")
         campos = self._campos_do_form(form)
         campos.update({
-            "txtDescricao": especificacao,
+            "selTipoProcedimento": casam[0]["id_tipo"],
+            # o campo tem maxlength=100 e o SEI rejeita em silêncio se vier maior
+            "txtDescricao": especificacao[:100],
             "txaObservacoes": observacoes,
             "rdoNivelAcesso": nivel_acesso,
             # mesmo mecanismo do documento: o botão é type=button e o JS troca
             # o flag de 1 para 2 antes de submeter
             "hdnFlagProcedimentoCadastro": "2",
+            # a tela pré-reserva um número e o deixa neste campo; a UI manda
+            # vazio e deixa o SEI atribuir na gravação
+            "hdnProtocoloFormatado": "",
+            "hdnSinIndividual": "N",
         })
+        # Assunto é obrigatório (o JS valida "Informe os Assuntos") e o SEI o
+        # preenche no cliente a partir do tipo. O formato é "<id>±<código> -
+        # <descrição>".
+        if assunto:
+            campos["hdnAssuntos"] = assunto
+        if not campos.get("hdnAssuntos"):
+            raise RuntimeError(
+                "Este tipo de processo exige assunto e a tela não trouxe o padrão. "
+                "Informe `assunto` no formato '<id>±<código> - <descrição>'."
+            )
         if hipotese_legal:
             campos["selHipoteseLegal"] = hipotese_legal
         if interessado:
