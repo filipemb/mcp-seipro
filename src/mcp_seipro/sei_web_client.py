@@ -443,6 +443,34 @@ class SEIWebClient:
             )
         return (str(escolhida.get("Sigla") or termo), str(escolhida.get("id_unidade") or ""))
 
+    async def _pesquisa_rapida(self, protocolo: str) -> Optional[httpx.Response]:
+        """Resolve um protocolo pela caixa de pesquisa rápida do topo da tela.
+
+        É lookup direto por número, não passa pelo índice de texto — funciona
+        para processo aberto há segundos.
+        """
+        if self._inbox_url is None:
+            return None
+        _, html = await self.fetch_inbox(detalhada=False)
+        soup = BeautifulSoup(html, "html.parser")
+        form = soup.find("form", id="frmProtocoloPesquisaRapida") or soup.find(
+            "form", action=re.compile("protocolo_pesquisa_rapida"))
+        if form is None:
+            return None
+        dados = self._campos_do_form(form)
+        dados["txtPesquisaRapida"] = protocolo
+        resp = await self._post_form(
+            urljoin(str(self._inbox_url), (form.get("action") or "").replace("&amp;", "&")),
+            dados, referer=str(self._inbox_url),
+        )
+        # aqui o teste de sessão caída tem que ser o campo de senha: a tela de
+        # resultado traz "txtUsuario" no próprio formulário de pesquisa e o
+        # heurístico solto daria falso positivo
+        if resp.status_code == 200 and 'name="pwdSenha"' not in resp.text:
+            self._populate_trabalhar_links(resp.text)
+            return resp
+        return None
+
     async def _abrir_processo(self, protocolo: str) -> httpx.Response:
         """Abre o frameset `procedimento_trabalhar` de um processo.
 
@@ -458,6 +486,17 @@ class SEIWebClient:
         for tentativa in (1, 2):
             if protocolo not in self._trabalhar_links:
                 await self.fetch_inbox(detalhada=False)
+            if protocolo not in self._trabalhar_links:
+                # A pesquisa rápida resolve o número direto, sem passar pelo
+                # índice — é o único caminho para processo recém-aberto, que
+                # nem entrou no Solr nem aparece na caixa enquanto não tem
+                # documento.
+                try:
+                    resp = await self._pesquisa_rapida(protocolo)
+                    if resp is not None and "id_procedimento=" in str(resp.url):
+                        return resp
+                except Exception as e:
+                    logger.info("Pesquisa rápida por %s falhou: %s", protocolo, e)
             if protocolo not in self._trabalhar_links:
                 # fora da caixa da unidade: a pesquisa alcança qualquer processo
                 # a que o usuário tem acesso e devolve o link já assinado
@@ -911,6 +950,141 @@ class SEIWebClient:
         if r2.status_code != 200:
             raise RuntimeError(f"árvore: HTTP {r2.status_code}")
         return r1, r2
+
+    async def listar_tipos_processo(self) -> list[dict]:
+        """Tipos de processo que a unidade pode abrir."""
+        html = await self.abrir_tela("procedimento_escolher_tipo")
+        soup = BeautifulSoup(html, "html.parser")
+        self._cache_tipo_processo = html
+        return [
+            {"id_tipo": re.search(r"escolher\((\d+)\)", a["onclick"]).group(1),
+             "nome": a.get_text(strip=True)}
+            for a in soup.find_all("a", onclick=re.compile(r"escolher\(\d+\)"))
+            if a.get_text(strip=True)
+        ]
+
+    async def listar_hipoteses_legais(self, nivel_acesso: str = "1") -> list[dict]:
+        """Hipóteses legais aceitas para o nível de acesso informado.
+
+        A lista muda entre restrito e sigiloso e não vem renderizada na tela:
+        o SEI a carrega por AJAX depois que o nível é escolhido.
+        """
+        html, r_cad = await self._abrir_cadastro_processo()
+        m = re.search(
+            r"controlador_ajax\.php\?acao_ajax=hipotese_legal_select_nome_base_legal[^'\"]*",
+            r_cad.text,
+        )
+        if not m:
+            return []
+        resp = await self._http.post(
+            urljoin(str(r_cad.url), m.group(0).replace("&amp;", "&")),
+            content=f"nome=null&valor=&idSugestao=&staNivelAcesso={nivel_acesso}",
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "Referer": str(r_cad.url)},
+        )
+        return [
+            {"id": v, "nome": t.strip()}
+            for v, t in re.findall(r'<option value="([^"]*)"[^>]*>([^<]*)</option>', resp.text)
+            if v and v != "null"
+        ]
+
+    async def _abrir_cadastro_processo(self, id_tipo: str = "411"):
+        """Navega da escolha de tipo até o formulário de abertura de processo."""
+        html = await self.abrir_tela("procedimento_escolher_tipo")
+        soup = BeautifulSoup(html, "html.parser")
+        form = soup.find("form", id="frmProcedimentoEscolherTipo")
+        if form is None:
+            raise RuntimeError("Formulário de escolha de tipo de processo não encontrado.")
+        dados = self._campos_do_form(form)
+        dados["hdnIdTipoProcedimento"] = id_tipo
+        resp = await self._post_form(
+            urljoin(str(self._inbox_url), (form.get("action") or "").replace("&amp;", "&")),
+            dados, referer=str(self._inbox_url),
+        )
+        if resp.status_code != 200 or "txtUsuario" in resp.text:
+            raise RuntimeError("Não consegui abrir o formulário de processo.")
+        return html, resp
+
+    async def criar_processo(
+        self,
+        tipo: str,
+        especificacao: str,
+        *,
+        nivel_acesso: str = "0",
+        hipotese_legal: str = "",
+        observacoes: str = "",
+        interessado: str = "",
+    ) -> dict:
+        """Abre processo na unidade atual. Não tramita: fica aberto aqui.
+
+        `nivel_acesso` "1" (restrito) e "2" (sigiloso) exigem `hipotese_legal`
+        — o id vem de `listar_hipoteses_legais`.
+        """
+        tipos = await self.listar_tipos_processo()
+        alvo = tipo.strip().lower()
+        casam = [t for t in tipos if t["nome"].strip().lower() == alvo] or \
+                [t for t in tipos if alvo in t["nome"].strip().lower()]
+        if not casam:
+            raise RuntimeError(
+                f"Tipo de processo {tipo!r} indisponível. Alguns: "
+                + ", ".join(t["nome"] for t in tipos[:12])
+            )
+        if len(casam) > 1:
+            raise RuntimeError(
+                f"{tipo!r} casa {len(casam)}: " + ", ".join(t["nome"] for t in casam)
+            )
+        if nivel_acesso != "0" and not hipotese_legal:
+            raise RuntimeError(
+                "Nível restrito ou sigiloso exige hipótese legal "
+                "(veja listar_hipoteses_legais)."
+            )
+
+        _, r_cad = await self._abrir_cadastro_processo(casam[0]["id_tipo"])
+        soup = BeautifulSoup(r_cad.text, "html.parser")
+        form = soup.find("form", id="frmProcedimentoCadastro")
+        if form is None:
+            raise RuntimeError("Formulário de cadastro de processo não encontrado.")
+        campos = self._campos_do_form(form)
+        campos.update({
+            "txtDescricao": especificacao,
+            "txaObservacoes": observacoes,
+            "rdoNivelAcesso": nivel_acesso,
+            # mesmo mecanismo do documento: o botão é type=button e o JS troca
+            # o flag de 1 para 2 antes de submeter
+            "hdnFlagProcedimentoCadastro": "2",
+        })
+        if hipotese_legal:
+            campos["selHipoteseLegal"] = hipotese_legal
+        if interessado:
+            campos["txtInteressadoProcedimento"] = interessado
+
+        resp = await self._post_form(
+            urljoin(str(r_cad.url), (form.get("action") or "").replace("&amp;", "&")),
+            campos, referer=str(r_cad.url),
+        )
+        if resp.status_code != 200 or "txtUsuario" in resp.text:
+            raise RuntimeError("Falha ao abrir o processo.")
+        validacao = re.search(r"txaInfraValidacao[^>]*>([^<]+)", resp.text)
+        if validacao and validacao.group(1).strip():
+            raise RuntimeError(f"SEI recusou: {validacao.group(1).strip()}")
+
+        m_prot = re.search(r"hdnProtocoloFormatado\"[^>]*value=\"([\d./-]+)\"", resp.text) \
+            or re.search(r">(\d{15,})<", resp.text)
+        m_id = re.search(r"id_procedimento=(\d+)", str(resp.url)) \
+            or re.search(r"id_procedimento=(\d+)", resp.text)
+        protocolo = m_prot.group(1) if m_prot else ""
+        if not protocolo:
+            raise RuntimeError("Processo pode não ter sido aberto: protocolo não retornou.")
+        self._trabalhar_links.clear()
+        return {
+            "protocolo": protocolo,
+            "id_procedimento": m_id.group(1) if m_id else "",
+            "tipo": casam[0]["nome"],
+            "especificacao": especificacao,
+            "nivel_acesso": nivel_acesso,
+            "hipotese_legal": hipotese_legal,
+            "aviso": "Processo aberto na unidade e NÃO tramitado.",
+        }
 
     async def listar_tipos_documento(self, protocolo_formatado: str) -> list[dict]:
         """Tipos de documento que a unidade pode gerar neste processo.
