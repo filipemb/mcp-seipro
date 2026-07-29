@@ -26,6 +26,11 @@ from mcp_seipro.sei_styles import (
     html_referencia_sei, html_destinatario,
 )
 from mcp_seipro import access_control
+from mcp_seipro.dotenv import carregar_env
+
+# Antes de qualquer leitura de os.environ: permite manter a credencial num .env
+# em vez de na configuração do cliente MCP.
+carregar_env()
 
 logger = logging.getLogger(__name__)
 

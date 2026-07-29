@@ -98,6 +98,40 @@ Três detalhes do SEI que essa navegação impõe, e que valem para quem for est
   UTF-8 não dá erro: a busca simplesmente devolve zero registros para qualquer termo
   acentuado.
 
+### Credenciais em `.env`, fora da configuração do MCP
+
+A configuração do cliente MCP costuma ficar versionada ou sincronizada entre máquinas,
+e não é lugar de senha. Desde esta versão o servidor lê um `.env` no início, antes de
+qualquer acesso a variável de ambiente:
+
+```bash
+cp .env.example .env
+$EDITOR .env          # preencha SEI_URL, SEI_USUARIO, SEI_SENHA, SEI_ORGAO
+```
+
+Ordem de busca do arquivo, na primeira ocorrência:
+
+1. o caminho em `SEI_ENV_FILE`
+2. `.env` no diretório de trabalho
+3. `.env` na raiz do projeto
+4. `~/.sei/.env`
+
+**Variável já definida no ambiente vence o arquivo** — dá para sobrescrever um valor
+pontualmente sem editar o `.env`. Com isso, o registro do MCP fica sem segredo nenhum:
+
+```json
+{
+  "mcpServers": {
+    "seipro": {
+      "command": "mcp-seipro",
+      "env": { "SEI_ENV_FILE": "/home/voce/.sei/.env" }
+    }
+  }
+}
+```
+
+O `.env` está no `.gitignore`. Nunca comite o arquivo preenchido — só o `.env.example`.
+
 ### Registro no Claude Code
 
 Adicione ao `.mcp.json` do projeto ou `~/.claude.json` (global):
