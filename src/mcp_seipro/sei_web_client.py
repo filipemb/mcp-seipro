@@ -1068,6 +1068,16 @@ class SEIWebClient:
         if validacao and validacao.group(1).strip():
             raise RuntimeError(f"SEI recusou: {validacao.group(1).strip()}")
 
+        # ARMADILHA: `hdnProtocoloFormatado` já vem preenchido no formulário —
+        # o SEI pré-reserva o número ao abrir a tela. Achar esse campo NÃO
+        # prova que o processo foi criado. Se o formulário voltou, não foi.
+        if BeautifulSoup(resp.text, "html.parser").find("form", id="frmProcedimentoCadastro"):
+            raise RuntimeError(
+                "O SEI devolveu o formulário de abertura em vez de criar o processo. "
+                "Falta algum campo que a tela preenche por JavaScript; o número que "
+                "aparece no formulário é apenas pré-reservado e não foi consumido."
+            )
+
         m_prot = re.search(r"hdnProtocoloFormatado\"[^>]*value=\"([\d./-]+)\"", resp.text) \
             or re.search(r">(\d{15,})<", resp.text)
         m_id = re.search(r"id_procedimento=(\d+)", str(resp.url)) \
